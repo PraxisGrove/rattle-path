@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-path`: Pure-Rattle Lexical Path Manipulation & Traversal-Proof Confinement.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - RFC-safe POSIX lexical normalization (`normalize`)
+//! - Strict root-confined join (`join_confined`) blocking `..` root escape, NUL bytes,
+//!   backslash separators, Windows drive prefixes & absolute-path override attacks
+//! - `relative_to`, `parent`, `file_name`, `file_stem`, `extension`
+//! - Safe URL-path to confined relative filesystem path decoder (`url_path_to_confined`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathError {
+    NullByte,
+    TraversalEscape,
+    AbsoluteOverride,
+    InvalidEncoding,
+}
+
+/// Lexically normalizes a POSIX path (collapsing `//`, `.`, and resolving `..` safely).
+pub fn normalize(path: &str) -> String {
+    let is_abs = path.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = stack.last() {
+                if last != ".." {
+                    stack.pop();
+                    continue;
+                }
+            }
+            if !is_abs {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+    if is_abs {
+        if stack.is_empty() {
+            String::from("/")
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    } else if stack.is_empty() {
+        String::from(".")
+    } else {
+        stack.join("/")
+    }
+}
+
+/// Joins an untrusted relative path onto `root`, guaranteeing the resolved lexical path
+/// remains strictly inside `root` (prevents `../` escape, NUL injection, backslashes & drive prefixes).
+pub fn join_confined(root: &str, untrusted: &str) -> Result<String, PathError> {
+    if root.bytes().any(|b| b == 0) || untrusted.bytes().any(|b| b == 0) {
+        return Err(PathError::NullByte);
+    }
+    if untrusted.starts_with('/') || untrusted.starts_with('\\') {
+        return Err(PathError::AbsoluteOverride);
+    }
+    if untrusted.contains('\\') {
+        return Err(PathError::TraversalEscape);
+    }
+    let clean_root = normalize(root);
+    let mut rel_parts: Vec<&str> = Vec::new();
+    for seg in untrusted.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        // Block Windows drive letters like `C:` inside segments
+        if seg.contains(':') && seg.len() >= 2 && seg.as_bytes()[1] == b':' {
+            return Err(PathError::AbsoluteOverride);
+        }
+        if seg == ".." {
+            if rel_parts.pop().is_none() {
+                return Err(PathError::TraversalEscape);
+            }
+        } else {
+            rel_parts.push(seg);
+        }
+    }
+    if rel_parts.is_empty() {
+        return Ok(clean_root);
+    }
+    if clean_root == "/" {
+        Ok(format!("/{}", rel_parts.join("/")))
+    } else if clean_root == "." {
+        Ok(rel_parts.join("/"))
+    } else {
+        Ok(format!("{}/{}", clean_root, rel_parts.join("/")))
+    }
+}
+
+/// Computes the relative path from `base` to `target` (both normalized lexically).
+pub fn relative_to(base: &str, target: &str) -> String {
+    let b = normalize(base);
+    let t = normalize(target);
+    let b_segs: Vec<&str> = b.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    let t_segs: Vec<&str> = t.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    let common = b_segs
+        .iter()
+        .zip(t_segs.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let mut out = Vec::new();
+    for _ in common..b_segs.len() {
+        out.push("..");
+    }
+    for seg in &t_segs[common..] {
+        out.push(*seg);
+    }
+    if out.is_empty() {
+        String::from(".")
+    } else {
+        out.join("/")
+    }
+}
+
+pub fn file_name(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = trimmed.rsplit('/').next()?;
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+pub fn extension(path: &str) -> Option<&str> {
+    let name = file_name(path)?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        None
+    } else {
+        Some(ext)
+    }
+}
+
+pub fn file_stem(path: &str) -> Option<&str> {
+    let name = file_name(path)?;
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => Some(stem),
+        _ => Some(name),
+    }
+}
+
+pub fn parent(path: &str) -> Option<String> {
+    let clean = normalize(path);
+    if clean == "/" || clean == "." {
+        return None;
+    }
+    match clean.rsplit_once('/') {
+        Some(("", _)) => Some(String::from("/")),
+        Some((dir, _)) => Some(String::from(dir)),
+        None => Some(String::from(".")),
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a percent-encoded URL path and confines it strictly under `root`.
+pub fn url_path_to_confined(root: &str, url_path: &str) -> Result<String, PathError> {
+    let raw = url_path.as_bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            if i + 2 >= raw.len() {
+                return Err(PathError::InvalidEncoding);
+            }
+            let hi = hex_nibble(raw[i + 1]).ok_or(PathError::InvalidEncoding)?;
+            let lo = hex_nibble(raw[i + 2]).ok_or(PathError::InvalidEncoding)?;
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(raw[i]);
+            i += 1;
+        }
+    }
+    let s = core::str::from_utf8(&decoded).map_err(|_| PathError::InvalidEncoding)?;
+    let stripped = s.trim_start_matches('/');
+    join_confined(root, stripped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_normalize_confinement_relative_and_url_traversal_blocks() {
+        assert_eq!(normalize("/var//log/./app/../audit/"), "/var/log/audit");
+        assert_eq!(normalize("a/b/../../c"), "c");
+        assert_eq!(normalize("/../../../etc"), "/etc");
+
+        assert_eq!(join_confined("/srv/data", "exports/2026/a.csv"), Ok(String::from("/srv/data/exports/2026/a.csv")));
+        assert_eq!(join_confined("/srv/data", "a/b/../c.json"), Ok(String::from("/srv/data/a/c.json")));
+        assert_eq!(join_confined("/srv/data", "../../etc/passwd"), Err(PathError::TraversalEscape));
+        assert_eq!(join_confined("/srv/data", "/etc/passwd"), Err(PathError::AbsoluteOverride));
+        assert_eq!(join_confined("/srv/data", "a\0b"), Err(PathError::NullByte));
+        assert_eq!(join_confined("/srv/data", "..\\secret"), Err(PathError::TraversalEscape));
+
+        assert_eq!(url_path_to_confined("/srv/static", "/models/%2e%2e/%2e%2e/etc/shadow"), Err(PathError::TraversalEscape));
+        assert_eq!(url_path_to_confined("/srv/static", "/models/v1/card.md"), Ok(String::from("/srv/static/models/v1/card.md")));
+
+        assert_eq!(relative_to("/a/b/c", "/a/d/e.txt"), "../../d/e.txt");
+        assert_eq!(file_name("/a/b/archive.tar.gz"), Some("archive.tar.gz"));
+        assert_eq!(extension("/a/b/archive.tar.gz"), Some("gz"));
+        assert_eq!(file_stem("/a/b/.env"), Some(".env"));
+        assert_eq!(extension("/a/b/.env"), None);
+        assert_eq!(parent("/a/b/c"), Some(String::from("/a/b")));
+    }
+}

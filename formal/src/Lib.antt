@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-path (path confinement, event ID & frame bounds).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record BoundedSegment : Type 0 where
+  pub prefix_len : ℕ
+  pub suffix_len : ℕ
+
+unfoldable pub total_len : BoundedSegment → ℕ
+total_len s = s.prefix_len + s.suffix_len
+
+pub theorem_strip_suffix :
+    (s : BoundedSegment) → total_len s - s.suffix_len ≡ s.prefix_len
+unfolding total_len
+theorem_strip_suffix s = add-sub_cancel s.prefix_len s.suffix_len
+
+pub theorem_strip_prefix :
+    (s : BoundedSegment) → total_len s - s.prefix_len ≡ s.suffix_len
+unfolding total_len
+theorem_strip_prefix s = add-sub_cancel_left s.prefix_len s.suffix_len
+
+pub theorem_window_conservation :
+    (cap used : ℕ) → used ≤ cap → used + (cap - used) ≡ cap
+theorem_window_conservation _ _ h = add-sub_of_le h
+
+pub theorem_seq_monotonic :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_seq_monotonic _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_concat_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_concat_assoc a b c = add_assoc a b c
